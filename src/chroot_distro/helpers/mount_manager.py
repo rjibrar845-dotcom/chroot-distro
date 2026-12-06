@@ -23,7 +23,11 @@ The mount table is read, never guessed. `/proc/mounts` lists in mount order, so 
 (`decode_mount_path`) and canonical, which is what lets the prefix scan skip a
 realpath per line on Android tables with hundreds of entries.
 
-Failures are graded rather than uniform. A refused unmount falls back to MNT_DETACH,
+On Android, cleanup first stops propagation from nested mount trees, including
+binds left by older sessions. Even detaching a whole shared tree can remove a
+submount from the host. If a tree cannot be isolated, leave it mounted.
+
+A refused unmount falls back to MNT_DETACH,
 and for the targets that routinely EBUSY on logout (`_BUSY_PRONE_BASENAMES`) that
 fallback is expected and stays at debug level. A special mount marked optional, or
 forced optional by the caller, returns False instead of raising. tmpfs options are
@@ -52,8 +56,10 @@ import logging
 import os
 import re
 import stat
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
+from chroot_distro.constants import IS_TERMUX
 from chroot_distro.exceptions import MountError
 from chroot_distro.message import warn
 from chroot_distro.syscalls._constants import MS_PRIVATE, MS_REC, MS_SLAVE
@@ -403,9 +409,26 @@ def safe_unmount(target: str, holder: NamespaceHolder | None = None) -> None:
             raise MountError(f"Failed to unmount {target} (lazy umount also failed): {e_lazy}") from e_lazy
 
 
+def _protect_mount_parents(mounts: list[str], holder: NamespaceHolder | None = None) -> None:
+    """Stop outward propagation before unmounting any child of a shared bind."""
+    if not IS_TERMUX:
+        return
+    # Sort with a trailing slash so /system-other cannot separate /system from /system/bin.
+    paths = sorted({path + os.sep for path in mounts})
+    protected = ""
+    for parent, child in pairwise(paths):
+        if not child.startswith(parent) or (protected and parent.startswith(protected)):
+            continue
+        target = parent.removesuffix(os.sep)
+        if not make_rslave(target, holder=holder):
+            raise MountError(f"Cannot safely unmount {target}: could not stop propagation to the Android host")
+        protected = parent
+
+
 def unmount_all(rootfs: str, holder: NamespaceHolder | None = None) -> None:
     """Unmount all active mount points nested under rootfs in correct order."""
     mounts = get_active_mounts(rootfs, holder=holder)
+    _protect_mount_parents(mounts, holder)
     for m in mounts:
         safe_unmount(m, holder=holder)
 
@@ -433,6 +456,7 @@ def _sweep_matching_mounts(marker: str) -> int:
         if marker + "/" in mount_point or mount_point.endswith(marker):
             targets.append(mount_point)
     targets.sort(key=lambda p: len(p.split(os.sep)), reverse=True)
+    _protect_mount_parents(targets)
     removed = 0
     for target in targets:
         try:

@@ -82,3 +82,63 @@ def test_bind_is_recursive_userns_pseudo():
     assert isolation.bind_is_recursive("/dev", "/rootfs/dev", "/rootfs/run", use_userns=True) is True
     # Without userns, /sys is not forced recursive.
     assert isolation.bind_is_recursive("/sys", "/rootfs/sys", "/rootfs/run", use_userns=False) is False
+
+
+@pytest.mark.parametrize("source", sorted(isolation._ANDROID_SYS_MOUNTS))
+def test_android_partition_stops_outbound_propagation_before_next_bind(monkeypatch, tmp_path, source):
+    manager = isolation.mount_manager
+    events = []
+    target = str(tmp_path / "partition")
+    child = str(tmp_path / "partition/bin")
+    monkeypatch.setattr(isolation, "IS_TERMUX", True)
+    monkeypatch.setattr(manager, "safe_mount", lambda src, dst, **kw: events.append(("bind", dst, kw["recursive"])))
+    monkeypatch.setattr(manager, "is_mounted", lambda *a, **kw: True)
+    monkeypatch.setattr(manager, "set_propagation", lambda dst, flags: events.append(("propagation", dst, flags)))
+
+    isolation.apply_bind_mounts(str(tmp_path), [(source, target), ("/other", child)])
+
+    assert events == [
+        ("bind", target, True),
+        ("propagation", target, manager.MS_REC | manager.MS_SLAVE),
+        ("bind", child, False),
+    ]
+
+
+def test_android_partition_propagation_failure_stops_setup_and_cleanup(monkeypatch, tmp_path):
+    from chroot_distro.exceptions import MountError
+
+    manager = isolation.mount_manager
+    events = []
+    target = str(tmp_path / "system")
+    monkeypatch.setattr(isolation, "IS_TERMUX", True)
+    monkeypatch.setattr(manager, "safe_mount", lambda src, dst, **kw: events.append(("bind", dst)))
+    monkeypatch.setattr(manager, "make_rslave", lambda *a, **kw: False)
+    monkeypatch.setattr(manager, "safe_unmount", lambda dst, **kw: events.append(("unmount", dst)))
+
+    with pytest.raises(MountError, match="propagation"):
+        isolation.apply_bind_mounts(
+            str(tmp_path),
+            [("/system", target), ("/other", str(tmp_path / "system/bin"))],
+            best_effort_sources=frozenset({"/system"}),
+        )
+    monkeypatch.setattr(manager, "IS_TERMUX", True)
+    mounts = [str(tmp_path / "system/bin"), target]
+    monkeypatch.setattr(manager, "get_active_mounts", lambda *a, **kw: mounts)
+    with pytest.raises(MountError, match="propagation"):
+        manager.unmount_all(str(tmp_path))
+    assert events == [("bind", target)]
+
+
+def test_termux_cleanup_isolates_stale_mount_trees_before_unmounting(monkeypatch):
+    manager = isolation.mount_manager
+    mounts = ["/r/system/bin/sub", "/r/system/bin", "/r/system-other", "/r/system", "/r/apex/a", "/r/apex"]
+    events = []
+    monkeypatch.setattr(manager, "IS_TERMUX", True)
+    monkeypatch.setattr(manager, "get_active_mounts", lambda *a, **kw: mounts)
+    monkeypatch.setattr(manager, "make_rslave", lambda dst, **kw: events.append(("protect", dst)) or True)
+    monkeypatch.setattr(manager, "safe_unmount", lambda dst, **kw: events.append(("unmount", dst)))
+
+    manager.unmount_all("/r")
+
+    assert events[:2] == [("protect", "/r/apex"), ("protect", "/r/system")]
+    assert events[2:] == [("unmount", path) for path in mounts]

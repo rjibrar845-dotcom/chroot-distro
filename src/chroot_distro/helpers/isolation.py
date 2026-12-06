@@ -20,10 +20,12 @@ What a bind needs is decided by `bind_is_recursive`, and each clause is a kernel
 platform fact, not a preference: /run holds nested socket submounts, /apex is a
 tmpfs whose entries are separate mounts with the bionic linker under one of them,
 and inside a user namespace a non-recursive bind of /sys or /dev is refused outright
-because their locked submounts cannot be split off. A /dev bind is also made rslave
-straight away, or the devpts mounted into it next propagates back onto the host /dev.
+because their locked submounts cannot be split off. A /dev bind becomes rslave
+before devpts mounts under it. Android system binds also become rslave so logout
+cannot unmount shared submounts such as /system/bin on the host.
 
-Failure policy is per source. A bind listed in *best_effort_sources* warns and is
+A failure to stop propagation on an Android system bind aborts setup even for
+an optional source. Otherwise a bind in *best_effort_sources* warns and is
 skipped, anything else re-raises, and a missing mount namespace is not an error at
 all: both session wrappers yield None so the caller runs unisolated rather than not
 at all. The fresh tmpfs /dev under maximum isolation is the same shape, since some
@@ -43,6 +45,7 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 from chroot_distro.constants import IS_TERMUX
+from chroot_distro.exceptions import MountError
 from chroot_distro.helpers import mount_manager, namespace
 from chroot_distro.helpers.namespace import NamespaceError, NamespaceHolder
 from chroot_distro.helpers.rootfs import write_resolv_conf
@@ -159,6 +162,8 @@ def apply_bind_mounts(
         # next (/dev/pts, devpts) propagate copies back onto the host /dev.
         if holder is None and dst_real == dev_root:
             mount_manager.make_rslave(dst)
+        if IS_TERMUX and src in _ANDROID_SYS_MOUNTS and not mount_manager.make_rslave(dst, holder=holder):
+            raise MountError(f"Could not stop mount propagation from {dst} to the Android host")
 
 
 def finalize_holder(holder: NamespaceHolder, container_key: str, *, hostname: str) -> None:
